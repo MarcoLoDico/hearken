@@ -4,7 +4,7 @@ Token-and-Duration Transducer: frame-synchronous decoding, so it cannot
 "run on" and invent sentences during silence the way attention decoders can,
 and every token carries a native timestamp and confidence.
 
-Vocabulary biasing uses parakeet-mlx's trie booster, which requires beam search.
+Vocabulary biasing uses parakeet-mlx's trie booster, applied in hearken's greedy decoder (or the library's beam search).
 
 Front-end note: parakeet-mlx (<=0.7.0) computes the STFT magnitude as
 |re| + |im| rather than sqrt(re^2 + im^2) as NeMo does. ``frontend="nemo"``
@@ -68,7 +68,9 @@ class ParakeetEngine(Engine):
         self.fixed_window = True  # constant encoder shapes; see chunking.plan_chunks
         self._model = None
         self._booster_vocab: tuple[str, ...] | None = None
+        self._booster_obj = None
         self._decoding = None
+        self._decoding_key = None
 
     def load(self) -> None:
         from parakeet_mlx import from_pretrained
@@ -79,25 +81,34 @@ class ParakeetEngine(Engine):
         except Exception as e:
             raise EngineError(f"failed to load {self.model_key}: {e}") from e
 
-    def _decoding_config(self, vocab: list[str]):
+    def _booster(self, vocab: list[str]):
+        """Trie booster for the vocabulary (None without one). Cached per vocabulary."""
         from parakeet_mlx.boost import lift, words
-        from parakeet_mlx.parakeet import Beam, DecodingConfig, Greedy
 
-        key = tuple(sorted(vocab))
-        if self._decoding is not None and key == self._booster_vocab:
+        key = tuple(sorted(t for t in vocab if t.strip()))
+        if not key:
+            return None
+        if key != self._booster_vocab:
+            weights = {term: self.boost_weight for term in key}
+            self._booster_obj = lift(words(weights), self._model.vocabulary)
+            self._booster_vocab = key
+        return self._booster_obj
+
+    def _decoding_config(self, vocab: list[str]):
+        """Library decoding config, used only for beam search (beam_size > 1).
+
+        Greedy decoding, with or without a vocabulary, goes through hearken's
+        batched decoder (tdt_batch), which applies the booster itself.
+        """
+        from parakeet_mlx.parakeet import Beam, DecodingConfig
+
+        booster = self._booster(vocab)
+        key = (self._booster_vocab if booster is not None else None)
+        if self._decoding is not None and self._decoding_key == key:
             return self._decoding
-        if vocab:
-            # The trie booster only acts during beam search, so a vocabulary
-            # implies beam decoding (beam 4 if greedy was configured).
-            weights = {term: self.boost_weight for term in vocab if term.strip()}
-            booster = lift(words(weights), self._model.vocabulary)
-            dec = Beam(beam_size=max(self.beam_size, 4), booster=booster)
-        elif self.beam_size <= 1:
-            dec = Greedy()
-        else:
-            dec = Beam(beam_size=self.beam_size)
+        dec = Beam(beam_size=self.beam_size, booster=booster) if booster is not None else Beam(beam_size=self.beam_size)
         self._decoding = DecodingConfig(decoding=dec)
-        self._booster_vocab = key
+        self._decoding_key = key
         return self._decoding
 
     def transcribe_chunk(self, audio: np.ndarray, ctx: ChunkContext) -> list[Word]:
@@ -106,6 +117,8 @@ class ParakeetEngine(Engine):
 
         if self._model is None:
             raise EngineError("engine not loaded")
+        if self.beam_size <= 1:
+            return self.transcribe_batch([audio], [ctx])[0]
         cfg = self._model.preprocessor_config
         if len(audio) < cfg.hop_length * 4:
             return []
@@ -122,8 +135,8 @@ class ParakeetEngine(Engine):
     def transcribe_batch(self, audios: list[np.ndarray], ctxs: list[ChunkContext]) -> list[list[Word]]:
         """Encode chunks one by one (GPU-bound), then decode them all in lockstep.
 
-        Only greedy decoding without vocabulary is batched; beam search and
-        boosting fall back to the per-chunk path.
+        Greedy decoding (with or without a vocabulary) is batched; beam search
+        falls back to the per-chunk library path.
         """
         import mlx.core as mx
         from parakeet_mlx.audio import get_logmel
@@ -133,8 +146,12 @@ class ParakeetEngine(Engine):
 
         if self._model is None:
             raise EngineError("engine not loaded")
-        if self.beam_size > 1 or any(c.vocabulary for c in ctxs) or len(audios) == 1:
+        if self.beam_size > 1:
             return super().transcribe_batch(audios, ctxs)
+        vocabs = {tuple(c.vocabulary) for c in ctxs}
+        if len(vocabs) > 1:  # never happens in a run; keep each chunk's own vocabulary
+            return [self.transcribe_batch([a], [c])[0] for a, c in zip(audios, ctxs)]
+        booster = self._booster(list(vocabs.pop()) if vocabs else [])
         m = self._model
         cfg = m.preprocessor_config
         try:
@@ -148,7 +165,7 @@ class ParakeetEngine(Engine):
                 mx.eval(f)
                 feats.append(f[0])
                 keep.append(i)
-            decoded = decode_greedy_batch(m, feats)
+            decoded = decode_greedy_batch(m, feats, booster=booster)
         except Exception as e:
             raise EngineError(f"parakeet batched decoding failed: {e}") from e
         out: list[list[Word]] = [[] for _ in audios]

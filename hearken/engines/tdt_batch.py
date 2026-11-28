@@ -17,6 +17,12 @@ max-symbols anti-stall rule, the entropy confidence) is the same as
 parakeet_mlx.parakeet.ParakeetTDT.decode_greedy. bf16 batched matmuls can
 round differently from per-row ones, so rare near-tie tokens may differ. WER
 equivalence is checked on the benchmark (docs/RESULTS.md).
+
+Vocabulary boosting (optional ``booster``, a parakeet_mlx.boost machine) is
+applied the same way the library applies it in beam search: each chunk keeps
+a booster state, and the state's per-token deltas are added to the token
+log-probabilities before the argmax. Blank gets no delta. Confidence is
+computed from the unboosted distribution, so it still reflects the acoustics.
 """
 
 from __future__ import annotations
@@ -43,7 +49,7 @@ def _lstm_step(rnn, x, h, c):
     return out[:, -1], mx.stack(hs), mx.stack(cs)
 
 
-def decode_greedy_batch(model, features: list[mx.array]) -> list[list[tuple[int, float, float, float]]]:
+def decode_greedy_batch(model, features: list[mx.array], booster=None) -> list[list[tuple[int, float, float, float]]]:
     """Decode encoder outputs ``features`` (each [frames, dim]).
 
     Returns, per chunk, a list of (token_id, start_s, duration_s, confidence).
@@ -80,13 +86,24 @@ def decode_greedy_batch(model, features: list[mx.array]) -> list[list[tuple[int,
     stuck = [0] * B
     out: list[list[tuple[int, float, float, float]]] = [[] for _ in range(B)]
     active = [b for b in range(B) if lengths[b] > 0]
+    if booster is not None:
+        from parakeet_mlx.boost import advance, tabulate
+
+        deltas = tabulate(booster, V)
+        bstate = [booster.start] * B
+        blank_zero = mx.zeros((1,))
 
     while active:
         ia = mx.array(active)
         e = enc_proj[ia, mx.array([step[b] for b in active])]  # [A, H]
         logits = out_layer(act(e + dec_proj[ia]))  # [A, V+1+D]
         tok_logits = logits[:, : V + 1]
-        tok = mx.argmax(tok_logits, axis=-1)
+        if booster is not None:
+            bonus = mx.stack([mx.concatenate([deltas(bstate[b]), blank_zero]) for b in active])
+            scores = tok_logits.astype(mx.float32) - mx.logsumexp(tok_logits.astype(mx.float32), axis=-1, keepdims=True)
+            tok = mx.argmax(scores + bonus, axis=-1)
+        else:
+            tok = mx.argmax(tok_logits, axis=-1)
         dur = mx.argmax(logits[:, V + 1:], axis=-1)
         p = mx.softmax(tok_logits, axis=-1)
         conf = 1.0 - (-mx.sum(p * mx.log(p + 1e-10), axis=-1)) / log_vocab
@@ -101,6 +118,8 @@ def decode_greedy_batch(model, features: list[mx.array]) -> list[list[tuple[int,
                 out[b].append((t, step[b] * ratio, d * ratio, float(conf_l[k])))
                 emitted.append(b)
                 emitted_tok.append(t)
+                if booster is not None:
+                    bstate[b] = advance(booster, bstate[b], t)[0]
             step[b] += d
             if d != 0:
                 stuck[b] = 0

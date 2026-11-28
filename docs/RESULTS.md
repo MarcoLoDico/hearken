@@ -98,7 +98,7 @@ Snapping moves only boundaries that fall in VAD-detected silence; text is never 
 | Parakeet (beam + booster) | 2.88% → 2.88% | 25/28 → 26/28 |
 | Whisper | 6.47% → 5.76% | 25/28 → 28/28 |
 
-The differences are 0–2 words out of 278, so **no measurable effect** at this size. The strongest models already know these terms, and a single TTS voice is easy. Vocabulary is expected to matter for course-specific names, acronyms and coined notation that no model has seen. Measure on your own lectures with `hearken eval run --vocab both`.
+The differences are 0–2 words out of 278, so **no measurable effect** at this size. The strongest models already know these terms, and a single TTS voice is easy. Vocabulary is expected to matter for course-specific names, acronyms and coined notation that no model has seen. Measure on your own recordings with `hearken eval run --vocab both`.
 
 ## Speed and memory summary
 
@@ -147,6 +147,14 @@ The 2.6 GB that hearken saves has two causes. **Neither is parallel decoding.**
 **Decoding 16 chunks together adds no measurable memory** (3.09 GB either way). The model weights are loaded once and shared, and the encoder still runs one window at a time. Only the decoder is batched, and it holds just each window's encoder output (~3 MB) and a small LSTM state, about 50 MB for 16 windows. Batching is purely a speed change: 10.5 s → 3.5 s.
 
 The speedup over stock therefore breaks down as: bf16 encoder 14.1 → 10.5 s, then batched decoding 10.5 → 3.5 s. The end-to-end hearken run, including decoding the file, VAD and writing five output formats, takes 6.3 s against stock's 14.6 s.
+
+**Across more files.** These are full runs, wall time including model load, on all 10 TED talks, measured 2026-11-22.
+
+| | audio | stock parakeet-mlx | hearken `fast` | speedup |
+|---|---|---|---|---|
+| 10 TED talks (5.7–25.1 min) | 2.47 h | 87 s, 5.3–7.4 GB | 41 s, 3.1–3.3 GB | **2.09×** (1.65–2.33× per file) |
+
+Short files gain least (1.65× at 6 min), because model loading is a fixed cost. From about 15 minutes upwards the speedup is 2.1–2.3×, and hearken takes 15–17 s per audio hour against stock's 32–38 s.
 
 ## Known failure modes
 

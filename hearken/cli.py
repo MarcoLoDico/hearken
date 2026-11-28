@@ -185,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("inputs", nargs="+")
     p.add_argument("-o", "--output", help="output directory (default: <input>.transcript/ next to the input)")
     p.add_argument("-p", "--preset", default=presets.DEFAULT_PRESET, choices=list(presets.PRESETS))
-    p.add_argument("--vocab", help="vocabulary file (names, jargon), one term per line")
+    p.add_argument("--vocab", help="vocabulary file (names, jargon), one term per line; works best with --preset accurate")
     p.add_argument("--language", default="en", help="spoken language code (default en)")
     p.add_argument("--no-preprocess", action="store_true", help="skip DC/gain correction")
     p.add_argument("--metrics-json", help="write timing/memory metrics to this file")

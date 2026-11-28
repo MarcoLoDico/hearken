@@ -61,7 +61,7 @@ What hearken does instead:
 
 Batching itself adds no memory: weights are shared, encoding stays one window at a time, and the decoder holds only ~3 MB per window. RESULTS.md, "Compared with stock parakeet-mlx", breaks down every gigabyte and second against the stock library.
 
-Result on a 25-minute talk: the Parakeet stage drops from 27.8 s to 3.7 s and the whole run from 33.5 s to 5.7 s. On all 10 TED talks, WER is 3.07% vs 3.04% (7 words out of 26,513; bf16 rounding on near-ties, differences in both directions). Beam search and vocabulary boosting still use the per-chunk library path.
+Result on a 25-minute talk: the Parakeet stage drops from 27.8 s to 3.7 s and the whole run from 33.5 s to 5.7 s. On all 10 TED talks, WER is 3.07% vs 3.04% (7 words out of 26,513; bf16 rounding on near-ties, differences in both directions). Beam search still uses the per-chunk library path. Vocabulary boosting is applied inside the batched decoder.
 
 ## Model survey and selection
 
@@ -89,9 +89,11 @@ parakeet-mlx ≤ 0.7.0 computes the STFT magnitude as |re| + |im| instead of √
 
 A plain text file with one term per line. Each engine gets it in its own way:
 
-- Parakeet: trie booster during beam search (+2.0 log-score per completed term; a vocabulary switches Parakeet from greedy to beam 4, because the booster only acts in beam search),
+- Parakeet: parakeet-mlx's trie booster, applied inside hearken's batched greedy decoder. Each term's bonus (+2.0 log-prob per completed term) is added to the token log-probabilities before the argmax. A vocabulary no longer switches Parakeet to beam search. parakeet-mlx's TDT beam weights duration over token scores (0.3 × token + 0.7 × duration log-prob), which favours skipping hesitant stretches and drops repetitions and fillers. Its confidences (token × duration probability) are also much lower than greedy's, which floods the review list. Stronger boosting rewrites more text, so the weight stays at 2.
 - Qwen3-ASR: "Technical terms that may occur: …" as system context,
 - Whisper: "Glossary: …" initial prompt.
+
+The Parakeet booster rewards a term only when the word ends there, so it *penalises* inflections: with `regression` in the list, "regressions" is pushed towards "regression". List every form you need. Qwen3 reads the terms as context and has no such problem, so `--preset accurate` is the better choice when names matter.
 
 Biasing can also cause *false* insertions of a boosted term. The terms benchmark therefore reports both term recall and overall WER with the vocabulary off and on.
 
